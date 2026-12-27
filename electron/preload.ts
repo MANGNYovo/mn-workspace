@@ -67,6 +67,14 @@ contextBridge.exposeInMainWorld('mnAPI', {
     ipcRenderer.invoke('settings:set-start-with-windows', enabled),
 
   getAudioDevice: () => ipcRenderer.invoke('device:get-audio'),
+  outputVolume: (level?: number) => ipcRenderer.invoke('device:output-volume', level),
+  toggleOverlayLock: () => ipcRenderer.send('overlay:toggle-lock'),
+  onOverlayMenu: (callback: (x: number) => void) => {
+    ipcRenderer.on('overlay:menu', (_event, x: number) => callback(x))
+  },
+  onOverlayLocked: (callback: (locked: boolean) => void) => {
+    ipcRenderer.on('overlay:locked', (_event, locked: boolean) => callback(locked))
+  },
   getMicrophoneState: () => ipcRenderer.invoke('device:get-microphone'),
   toggleMicrophoneMute: () => ipcRenderer.invoke('device:toggle-microphone'),
   onMicrophoneChanged: (callback: (state: { available: boolean; muted: boolean | null; error?: string }) => void) => {

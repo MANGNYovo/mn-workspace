@@ -11,10 +11,19 @@ const js = ts.transpileModule(source, {
 }).outputText
 const { MicrophoneController } = await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`)
 
-test('helper only targets Analog 1/2 capture and never writes volume/default device', () => {
+test('microphone commands only target Analog 1/2 and never write volume/default device', () => {
   assert.match(source, /EDataFlow\.eCapture/)
   assert.match(source, /if \(match != null\) return false/)
-  assert.doesNotMatch(source, /MasterVolume\w*\s*=|SetDefault|Set-AudioDevice/)
+  const capture = source.slice(source.indexOf('public static class MNMicrophone'))
+  assert.doesNotMatch(capture, /MasterVolume\w*\s*=|SetDefault|Set-AudioDevice/)
+})
+
+test('output volume rejects invalid levels before starting the audio helper', async () => {
+  const controller = new MicrophoneController(() => assert.fail('unexpected microphone event'))
+  for (const level of [-1, 101, 1.5, NaN, '50', null]) {
+    assert.equal(await controller.outputVolume(level), null)
+  }
+  assert.equal(controller.child, null)
 })
 
 test('floating overlay script parses and microphone is separate from output switches', () => {

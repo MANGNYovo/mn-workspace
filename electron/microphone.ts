@@ -12,7 +12,31 @@ Import-Module AudioDeviceCmdlets
 Add-Type -ReferencedAssemblies ([AudioDeviceCmdlets.AudioDevice].Assembly.Location) -TypeDefinition @'
 using System;
 using CoreAudioApi;
+public static class MNPlayback {
+    public static void Request(int id, string command) {
+        int level = -1;
+        try {
+            var endpoint = new MMDeviceEnumerator().GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eMultimedia);
+            using (var output = endpoint.AudioEndpointVolume) {
+                if (command != "volume") {
+                    int value;
+                    if (!Int32.TryParse(command.Substring(7), out value) || value < 0 || value > 100)
+                        throw new ArgumentException();
+                    output.MasterVolumeLevelScalar = value / 100f;
+                }
+                level = (int)Math.Round(output.MasterVolumeLevelScalar * 100);
+            }
+        } catch { level = -1; }
+        MNMicrophone.SendLevel(id, level);
+    }
+}
 public static class MNMicrophone {
+    public static void SendLevel(int id, int level) {
+        lock(outputLock) {
+            Console.WriteLine("{\"id\":" + id + ",\"level\":" + level + "}");
+            Console.Out.Flush();
+        }
+    }
     static readonly object outputLock = new object();
     static MMDevice device;
     static AudioEndpointVolume volume;
@@ -59,6 +83,10 @@ public static class MNMicrophone {
                 string[] parts = line.Split('|');
                 int id;
                 if (parts.Length != 2 || !Int32.TryParse(parts[0], out id)) continue;
+                if (parts[1] == "volume" || parts[1].StartsWith("volume:")) {
+                    MNPlayback.Request(id, parts[1]);
+                    continue;
+                }
                 try {
                     if (!Bind()) { Send(id, null, "Analog 1/2 input missing or ambiguous"); continue; }
                     if (parts[1] == "toggle") volume.Mute = !volume.Mute;
@@ -76,7 +104,7 @@ public static class MNMicrophone {
 export class MicrophoneController {
   private child: ChildProcessWithoutNullStreams | null = null
   private sequence = 0
-  private pending = new Map<number, { resolve: (state: MicrophoneState) => void; timer: NodeJS.Timeout }>()
+  private pending = new Map<number, { resolve: (state: MicrophoneState | number | null) => void; timer: NodeJS.Timeout }>()
   constructor(private readonly changed: (state: MicrophoneState) => void) {}
 
   private start() {
@@ -95,10 +123,16 @@ export class MicrophoneController {
         buffer = buffer.slice(end + 1)
         try {
           const message = JSON.parse(line)
-          if (typeof message.id !== 'number' || typeof message.available !== 'boolean' ||
-              (message.muted !== null && typeof message.muted !== 'boolean')) continue
-          const state: MicrophoneState = { available: message.available, muted: message.muted, error: message.error }
-          this.changed(state)
+          if (typeof message.id !== 'number') continue
+          let state: MicrophoneState | number | null
+          if (Number.isInteger(message.level)) {
+            state = message.level >= 0 && message.level <= 100 ? message.level : null
+          } else {
+            if (typeof message.available !== 'boolean' ||
+                (message.muted !== null && typeof message.muted !== 'boolean')) continue
+            state = { available: message.available, muted: message.muted, error: message.error }
+            this.changed(state)
+          }
           const request = this.pending.get(message.id)
           if (request) {
             clearTimeout(request.timer)
@@ -115,7 +149,18 @@ export class MicrophoneController {
   }
 
   request(command: 'get' | 'toggle'): Promise<MicrophoneState> {
-    if (process.platform !== 'win32') return Promise.resolve({ available: false, muted: null })
+    return this.send(command).then(result =>
+      result && typeof result === 'object' ? result : { available: false, muted: null })
+  }
+
+  async outputVolume(level?: number): Promise<number | null> {
+    if (level !== undefined && (!Number.isInteger(level) || level < 0 || level > 100)) return null
+    const result = await this.send(level === undefined ? 'volume' : 'volume:' + level)
+    return typeof result === 'number' ? result : null
+  }
+
+  private send(command: string): Promise<MicrophoneState | number | null> {
+    if (process.platform !== 'win32') return Promise.resolve(null)
     this.start()
     const id = ++this.sequence
     return new Promise((resolve) => {

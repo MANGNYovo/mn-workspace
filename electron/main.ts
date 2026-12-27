@@ -71,7 +71,6 @@ let normalWindowWasMaximized = false
 let isMinimalWindowMode = false
 let tray: Tray | null = null
 let audioOverlayWindow: BrowserWindow | null = null
-let audioOverlayMoveTimer: NodeJS.Timeout | null = null
 let audioOverlayTopmostTimer: NodeJS.Timeout | null = null
 let audioOverlayFullscreenProcess: ReturnType<typeof spawn> | null = null
 let audioOverlayFullscreenRestartTimer: NodeJS.Timeout | null = null
@@ -84,7 +83,7 @@ let minimizeToTray = false
 let isQuitting = false
 let startedAtLogin = app.getLoginItemSettings().wasOpenedAtLogin
 
-const AUDIO_OVERLAY_WIDTH = 122
+const AUDIO_OVERLAY_WIDTH = 182
 const AUDIO_OVERLAY_HEIGHT = 42
 
 const microphone = new MicrophoneController((state) => {
@@ -1456,49 +1455,59 @@ function isAudioOverlayPositionVisible(position: AudioOverlayPosition) {
   })
 }
 
-async function loadAudioOverlayPosition() {
-  const savedPosition = await readJsonFile(getAudioOverlayPositionFilePath())
+let overlayAnchor: AudioOverlayPosition
+let overlayLocked = false
+let overlayDragging = false
 
-  if (isAudioOverlayPosition(savedPosition) && isAudioOverlayPositionVisible(savedPosition)) {
-    return {
-      x: Math.round(savedPosition.x),
-      y: Math.round(savedPosition.y),
-    }
+function fitAudioOverlay(position: AudioOverlayPosition) {
+  const { bounds } = screen.getDisplayMatching({ ...position, width: AUDIO_OVERLAY_WIDTH, height: AUDIO_OVERLAY_HEIGHT })
+  return {
+    x: Math.max(bounds.x, Math.min(position.x, bounds.x + bounds.width - AUDIO_OVERLAY_WIDTH)),
+    y: Math.max(bounds.y, Math.min(position.y, bounds.y + bounds.height - AUDIO_OVERLAY_HEIGHT)),
   }
-
-  return getDefaultAudioOverlayPosition()
 }
 
-function scheduleAudioOverlayPositionSave() {
-  if (!audioOverlayWindow || audioOverlayWindow.isDestroyed()) return
-
-  if (audioOverlayMoveTimer) {
-    clearTimeout(audioOverlayMoveTimer)
+async function loadAudioOverlayPosition() {
+  const saved = await readJsonFile(getAudioOverlayPositionFilePath())
+  overlayLocked = false
+  overlayAnchor = getDefaultAudioOverlayPosition()
+  if (isAudioOverlayPosition(saved)) {
+    overlayLocked = 'locked' in saved && saved.locked === true
+    overlayAnchor = { x: Math.round(saved.x), y: Math.round(saved.y) }
   }
+  return getOverlayTarget()
+}
 
-  audioOverlayMoveTimer = setTimeout(() => {
-    audioOverlayMoveTimer = null
+// Keep the preferred coordinates even while a display is disconnected.
+function getOverlayTarget() {
+  return isAudioOverlayPositionVisible(overlayAnchor)
+    ? fitAudioOverlay(overlayAnchor)
+    : getDefaultAudioOverlayPosition()
+}
 
-    if (!audioOverlayWindow || audioOverlayWindow.isDestroyed()) return
-
-    const { x, y } = audioOverlayWindow.getBounds()
-    void writeJsonFile(getAudioOverlayPositionFilePath(), { x, y }).catch((error) => {
-      console.error('Failed to save audio overlay position:', error)
-    })
-  }, 220)
+function saveOverlayPosition() {
+  void writeJsonFile(getAudioOverlayPositionFilePath(), { ...overlayAnchor, locked: overlayLocked })
+    .catch(error => console.error('Failed to save audio overlay position:', error))
 }
 
 function keepAudioOverlayOnScreen() {
-  if (!audioOverlayWindow || audioOverlayWindow.isDestroyed()) return
-
+  if (!audioOverlayWindow || audioOverlayWindow.isDestroyed() || overlayDragging) return
   const { x, y } = audioOverlayWindow.getBounds()
-
-  if (!isAudioOverlayPositionVisible({ x, y })) {
-    const defaultPosition = getDefaultAudioOverlayPosition()
-    audioOverlayWindow.setPosition(defaultPosition.x, defaultPosition.y, false)
-    scheduleAudioOverlayPositionSave()
+  const target = getOverlayTarget()
+  if (x !== target.x || y !== target.y) {
+    audioOverlayWindow.setPosition(target.x, target.y, false)
   }
 }
+
+ipcMain.on('overlay:toggle-lock', event => {
+  const win = audioOverlayWindow
+  if (!win || win.isDestroyed() || event.sender !== win.webContents) return
+  overlayLocked = !overlayLocked
+  win.setMovable(!overlayLocked)
+  win.webContents.send('overlay:locked', overlayLocked)
+  saveOverlayPosition()
+  keepAudioOverlayOnScreen()
+})
 
 function registerAudioOverlayScreenListeners() {
   if (audioOverlayScreenListenersRegistered) return
@@ -1583,6 +1592,67 @@ function getAudioOverlayHtml() {
       cursor: grab;
     }
 
+    .audio-switcher.locked {
+      -webkit-app-region: no-drag;
+      cursor: default;
+    }
+
+    #volume {
+      -webkit-app-region: no-drag;
+      appearance: none;
+      width: 60px;
+      height: 24px;
+      margin: 0;
+      background: transparent;
+      cursor: pointer;
+      --empty-track: rgba(83, 84, 94, 0.1);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      #volume { --empty-track: rgba(191, 193, 204, 0.1); }
+    }
+
+    #volume::-webkit-slider-runnable-track {
+      height: 3px;
+      border-radius: 2px;
+      background: linear-gradient(to right, var(--accent) var(--level, 0%), var(--empty-track) var(--level, 0%));
+    }
+
+    #volume::-webkit-slider-thumb {
+      appearance: none;
+      width: 9px;
+      height: 9px;
+      margin-top: -3px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+
+    #volume:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+
+    #position-menu {
+      position: fixed;
+      inset: 4px auto auto 0;
+      width: max-content;
+      height: 34px;
+      margin: 0;
+      padding: 0 12px;
+      border: 1px solid rgba(128, 128, 140, 0.25);
+      border-radius: 8px;
+      background: #fff;
+      color: #252530;
+      font: 12px "Malgun Gothic", sans-serif;
+      opacity: 1;
+      transform: none;
+    }
+
+    #position-menu:not(:popover-open) { display: none; }
+    #position-menu:hover { background: #efedf6; }
+    :root[data-theme='dark'] #position-menu { background: #282832; color: #fafaff; }
+    :root[data-theme='dark'] #position-menu:hover { background: #393943; }
+
     button {
       width: 28px;
       height: 28px;
@@ -1648,7 +1718,7 @@ function getAudioOverlayHtml() {
   </style>
 </head>
 <body>
-  <main id="switcher" class="audio-switcher" title="Drag to move">
+  <main id="switcher" class="audio-switcher" title="드래그로 이동 · 우클릭으로 위치 고정">
     <button type="button" data-device="speaker" aria-label="Switch to speaker" title="Speaker">
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <path d="M4.5 9.2v5.6h3.2l4.8 3.8V5.4L7.7 9.2H4.5Z" />
@@ -1671,13 +1741,75 @@ function getAudioOverlayHtml() {
         <path class="mute-slash" d="M5 5l14 14" />
       </svg>
     </button>
+    <input id="volume" type="range" min="0" max="100" step="1" aria-label="출력 볼륨" disabled />
   </main>
+  <button id="position-menu" type="button" popover="auto">위치 고정</button>
 
   <script>
     const api = window.mnAPI
     const switcher = document.getElementById('switcher')
     const buttons = Array.from(document.querySelectorAll('button[data-device]'))
     const micButton = document.getElementById('microphone')
+    const slider = document.getElementById('volume')
+    let pendingLevel
+    let updatingVolume = false
+
+    function displayVolume(level) {
+      slider.disabled = level === null
+      slider.value = level ?? 0
+      slider.style.setProperty('--level', slider.value + '%')
+      slider.title = level === null ? '출력 장치를 확인하세요' : '출력 볼륨 ' + level + '%'
+    }
+
+    // While dragging, keep only the latest value waiting for the audio helper.
+    async function updateVolume(level) {
+      if (updatingVolume) {
+        if (level !== undefined) pendingLevel = level
+        return
+      }
+      updatingVolume = true
+      try {
+        const actual = await api.outputVolume(level)
+        if (pendingLevel === undefined) displayVolume(actual)
+      } catch {
+        displayVolume(null)
+      } finally {
+        updatingVolume = false
+        if (pendingLevel !== undefined) {
+          const next = pendingLevel
+          pendingLevel = undefined
+          updateVolume(next)
+        }
+      }
+    }
+
+    slider.addEventListener('input', () => {
+      const level = Number(slider.value)
+      displayVolume(level)
+      updateVolume(level)
+    })
+    switcher.addEventListener('mouseenter', () => updateVolume())
+    const positionMenu = document.getElementById('position-menu')
+    function closePositionMenu() {
+      positionMenu.hidePopover()
+    }
+    api.onOverlayMenu(x => {
+      positionMenu.showPopover()
+      const left = Math.max(2, Math.min(x, window.innerWidth - positionMenu.offsetWidth - 2))
+      positionMenu.style.left = left + 'px'
+      positionMenu.focus()
+    })
+    positionMenu.addEventListener('click', () => {
+      closePositionMenu()
+      api.toggleOverlayLock()
+    })
+    window.addEventListener('blur', closePositionMenu)
+    api.onOverlayLocked(locked => {
+      positionMenu.textContent = locked ? '위치 고정 해제' : '위치 고정'
+      switcher.classList.toggle('locked', locked)
+      switcher.title = locked ? '위치 고정됨 · 우클릭으로 해제' : '드래그로 이동 · 우클릭으로 위치 고정'
+    })
+    updateVolume()
     let micBusy = false
     let micRefresh = null
     function renderMicrophone(state) {
@@ -1744,6 +1876,7 @@ function getAudioOverlayHtml() {
     }
 
     function renderDevice(device) {
+      if (currentDevice !== device) updateVolume()
       currentDevice = device
       buttons.forEach((button) => {
         button.classList.toggle('active', button.dataset.device === device)
@@ -1803,7 +1936,10 @@ function getAudioOverlayHtml() {
 
     const removeAudioListener = api.onAudioDeviceChanged((device) => renderDevice(device))
     const removeSettingsListener = api.onSettingsChanged((settings) => applySettings(settings))
-    const refreshTimer = window.setInterval(refreshDevice, 3000)
+    const refreshTimer = window.setInterval(() => {
+      refreshDevice()
+      if (!document.hidden) updateVolume()
+    }, 3000)
 
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
       api.loadSettings().then(applySettings).catch(console.error)
@@ -2131,6 +2267,7 @@ function startAudioOverlayTopmostGuard() {
       return
     }
 
+    if (overlayLocked) keepAudioOverlayOnScreen()
     keepAudioOverlayOnTop()
   }, 120)
 }
@@ -2139,6 +2276,7 @@ function showAudioOverlayOnTop() {
   if (!audioOverlayWindow || audioOverlayWindow.isDestroyed() || !audioOverlayEnabled || audioOverlaySuppressedByFullscreen) return
 
   keepAudioOverlayOnTop()
+  keepAudioOverlayOnScreen()
   audioOverlayWindow.showInactive()
   startAudioOverlayTopmostGuard()
 
@@ -2172,7 +2310,7 @@ async function createAudioOverlayWindow() {
     maximizable: false,
     minimizable: false,
     fullscreenable: false,
-    movable: true,
+    movable: !overlayLocked,
     alwaysOnTop: true,
     skipTaskbar: true,
     hasShadow: false,
@@ -2207,7 +2345,34 @@ async function createAudioOverlayWindow() {
     }, 0)
   })
 
-  audioOverlayWindow.on('move', scheduleAudioOverlayPositionSave)
+  const overlay = audioOverlayWindow
+  function showOverlayMenu() {
+    const x = screen.getCursorScreenPoint().x - overlay.getBounds().x
+    overlay.focus()
+    overlay.webContents.send('overlay:menu', x)
+  }
+  overlay.on('system-context-menu', event => {
+    event.preventDefault()
+    showOverlayMenu()
+  })
+  overlay.webContents.on('context-menu', showOverlayMenu)
+  overlay.webContents.on('did-finish-load', () => overlay.webContents.send('overlay:locked', overlayLocked))
+  overlay.on('will-move', event => {
+    if (overlayLocked) event.preventDefault()
+    else overlayDragging = true
+  })
+  overlay.on('moved', () => {
+    if (overlayDragging && !overlayLocked) {
+      const { x, y } = overlay.getBounds()
+      overlayAnchor = fitAudioOverlay({ x, y })
+      saveOverlayPosition()
+    }
+    overlayDragging = false
+    keepAudioOverlayOnScreen()
+  })
+  overlay.on('move', () => {
+    if (!overlayDragging) keepAudioOverlayOnScreen()
+  })
 
   audioOverlayWindow.on('close', (event) => {
     if (isQuitting) return
@@ -2225,11 +2390,7 @@ async function createAudioOverlayWindow() {
     microphone.stop()
     stopAudioOverlayTopmostGuard()
     audioOverlayWindow = null
-
-    if (audioOverlayMoveTimer) {
-      clearTimeout(audioOverlayMoveTimer)
-      audioOverlayMoveTimer = null
-    }
+    overlayDragging = false
   })
 
   const overlayUrl = `data:text/html;charset=UTF-8,${encodeURIComponent(getAudioOverlayHtml())}`
@@ -3106,6 +3267,11 @@ $device | Select-Object Index, Name, Default | ConvertTo-Json -Compress
 
 ipcMain.handle('device:get-audio', async () => {
   return await getCurrentAudioDevice()
+})
+
+ipcMain.handle('device:output-volume', (event, level?: number) => {
+  if (!audioOverlayEnabled || event.sender !== audioOverlayWindow?.webContents) return null
+  return microphone.outputVolume(level)
 })
 
 ipcMain.handle('device:get-microphone', (event) => {
